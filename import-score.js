@@ -78,15 +78,23 @@ export function buildImportedBar(measure,settings,index=0) {
       const error=Error("Measure "+(index+1)+", "+partNames[part]+". "+e.message);
       error.measureIndex=index;error.part=part;throw error;
     }
+    // Match the printed marks to notes that survived staff selection and
+    // review. Do not move marks onto another pitch or a different rhythm.
+    const key=(beat,duration,pitch)=>Math.round(beat*1000)+":"+Math.round(duration*1000)+":"+pitch;
+    const printed=new Map((measure.noteNotation?.[part]??[]).map(n=>[key(n.beat,n.duration,n.pitch),n.notation]));
+    for(const n of events){
+      const match=printed.get(key(n.beat,n.duration,n.writtenPitch??n.pitch));
+      if(match)n.notation=match;
+    }
     if(part!=="solo"){piano[part]=events;continue;}
     for (const n of events) {
       if(n.beat>cursor+.001) notes.push([null,n.beat-cursor]);
-      notes.push([n.pitch,n.duration,n.spelling,!!n.tied,...(n.writtenPitch==null?[]:[n.writtenPitch])]);
+      notes.push([n.pitch,n.duration,n.spelling,!!n.tied,...(n.notation?[n.writtenPitch??null,n.notation]:n.writtenPitch==null?[]:[n.writtenPitch])]);
       cursor=n.beat+n.duration;
     }
     if(cursor<length-.001)notes.push([null,length-cursor]);
   }
-  return {notes,piano,fifths:measure.fifths??settings.fifths,...(measure.meter?{meter:measure.meter}:{}),...(measure.clef?{clef:measure.clef}:{})};
+  return {notes,piano,...(measure.pageBreak?{pageBreak:true}:{}),...(measure.systemBreak?{systemBreak:true}:{}),...(measure.barlines?{barlines:measure.barlines}:{}),pianoClefs:{right:measure.pianoClefs?.right??settings.clefs?.right??"treble",left:measure.pianoClefs?.left??settings.clefs?.left??"bass"},fifths:measure.fifths??settings.fifths,...(measure.meter?{meter:measure.meter}:{}),...(measure.clef?{clef:measure.clef}:{})};
 }
 export function buildImportedScore(draft, id) {
   const s=draft.settings,bars=draft.measures.map((measure,index)=>buildImportedBar(measure,s,index));

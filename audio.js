@@ -1,7 +1,9 @@
-import {clamp,lowerBeat,barAt} from "./music.js";
+import {clamp,lowerBeat,barAt,playbackBar} from "./music.js";
 import {PitchDetector,OnsetDetector,ScoreFollower,normalizeSensitivity,responseGain} from "./follower.js";
 import {NeuralFollower} from "./neural-follower.js";
 import {PracticeMemory} from "./practice-memory.js";
+import {steadyTempo,tempoVariation} from "./tempo-variation.js";
+import {instrumentFor,laneInstrument} from "./instruments.js";
 const safeStop=(node,t)=>{try{node.stop(t);}catch{}};
 export class Sound{
   constructor(){this.voices=new Set();this.samples=new Map();this.loads=new Map();this.micTicket=0;this.volume=.82;this.guide=.76;}
@@ -20,31 +22,36 @@ export class Sound{
     await this.ctx.resume();if(this.ctx.state!=="running")throw Error("Audio is paused by your browser. Press play to enable it.");return this.ctx;
   }
   setVolume(n){this.volume=clamp(n,0,1);if(this.ctx)this.master.gain.setTargetAtTime(this.volume,this.ctx.currentTime,.02);}
-  root(p){return clamp(32+4*Math.round((p-32)/4),32,92);}
-  load(pitch){
-    const key=this.root(pitch);if(!this.loads.has(key)){
-      const job=fetch(`./assets/piano/${key}.mp3`).then(r=>{if(!r.ok)throw Error("Piano sample");return r.arrayBuffer();}).then(b=>this.ctx.decodeAudioData(b))
-        .then(b=>this.samples.set(key,b)).catch(()=>this.loads.delete(key));this.loads.set(key,job);
+  root(p,instrument="percussive"){return instrumentFor(instrument).root(p);}
+  load(pitch,instrument="percussive"){
+    const spec=instrumentFor(instrument),root=spec.root(pitch),key=spec.id+":"+root;
+    if(!this.loads.has(key)){
+      const job=fetch(`./assets/${spec.folder}/${root}.mp3`).then(r=>{if(!r.ok)throw Error("Instrument sample");return r.arrayBuffer();}).then(b=>this.ctx.decodeAudioData(b))
+        .then(b=>{this.samples.set(key,b);return b;}).catch(()=>{this.loads.delete(key);return null;});this.loads.set(key,job);
     }return this.loads.get(key);
   }
-  warm(pitches){return Promise.all([...new Set(pitches.map(n=>this.root(n)))].map(n=>this.load(n)));}
-  schedule(source,t,duration,volume,tail,pan=0,fall=1){
+  warm(pitches,instrument="percussive"){return Promise.all([...new Set(pitches.map(n=>this.root(n,instrument)))].map(n=>this.load(n,instrument)));}
+  schedule(source,t,duration,volume,tail,pan=0,fall=1,attack=.006){
     const c=this.ctx,env=c.createGain();t=Math.max(t,c.currentTime+.001);duration=Math.max(.03,duration);
     const amp=Math.max(.0002,volume),sustain=Math.max(.0002,amp*fall),p=c.createStereoPanner?.();
-    env.gain.setValueAtTime(.0001,t);env.gain.exponentialRampToValueAtTime(amp,t+.006);
+    env.gain.setValueAtTime(.0001,t);env.gain.exponentialRampToValueAtTime(amp,t+Math.min(attack,duration*.4));
     env.gain.exponentialRampToValueAtTime(sustain,t+Math.min(duration,.19));env.gain.setValueAtTime(sustain,t+duration);
     env.gain.exponentialRampToValueAtTime(.0001,t+duration+tail);
     source.connect(env);if(p){p.pan.value=pan;env.connect(p);p.connect(this.mix);}else env.connect(this.mix);
     const v={source,env};this.voices.add(v);source.onended=()=>{this.voices.delete(v);source.disconnect();env.disconnect();p?.disconnect();};
     source.start(t);safeStop(source,t+duration+tail+.015);
   }
-  voice(pitch,t,dur,strength,lane="piano"){
+  voice(pitch,t,dur,strength,lane="piano",instrument="percussive"){
     if(!this.ctx||strength<.001)return;
-    const c=this.ctx,key=this.root(pitch),sample=this.samples.get(key);
-    let src;if(sample){src=c.createBufferSource();src.buffer=sample;src.playbackRate.value=2**((pitch-key)/12);}
-    else{this.load(pitch);src=c.createOscillator();
-      this.wave??=c.createPeriodicWave(new Float32Array(7),new Float32Array([0,1,.54,.28,.10,.08,.04]));src.setPeriodicWave(this.wave);src.frequency.value=440*2**((pitch-69)/12);}
-    this.schedule(src,t,dur,strength*(sample?.62:.22),lane==="guide"?.10:.16,clamp((pitch-60)*.009+(lane==="guide"?.13:-.055),-.38,.38),sample?1:.45);
+    const spec=instrumentFor(instrument),c=this.ctx,root=spec.root(pitch),sample=this.samples.get(spec.id+":"+root);
+    let src;if(sample){src=c.createBufferSource();src.buffer=sample;src.playbackRate.value=2**((pitch-root)/12);
+      const loop=spec.loops?.[root];if(loop&&loop[0]>0&&loop[1]<sample.duration){src.loop=true;[src.loopStart,src.loopEnd]=loop;}
+    }else{this.load(pitch,instrument);src=c.createOscillator();
+      this.waves??={};
+      const partials=spec.id==="violin"?[0,1,.65,.44,.24,.19,.09]:[0,1,.54,.28,.10,.08,.04];
+      this.waves[spec.id]??=c.createPeriodicWave(new Float32Array(7),new Float32Array(partials));src.setPeriodicWave(this.waves[spec.id]);src.frequency.value=440*2**((pitch-69)/12);}
+    this.schedule(src,t,dur*spec.hold,strength*(sample?spec.level:.22),spec.tail??(lane==="guide"?.10:.16),
+      clamp((pitch-60)*.009+(lane==="guide"?.13:-.055),-.38,.38),sample?1:spec.id==="violin"?.8:.45,spec.attack);
   }
   tone(hz,duration=.9,when=this.ctx.currentTime+.015,volume=.2){
     const osc=this.ctx.createOscillator();osc.frequency.value=hz;this.schedule(osc,when,duration,volume,.06);
@@ -97,13 +104,13 @@ export class Sound{
 const adjustmentSpan = 1.5;
 
 export class Transport{
-  constructor(sound,frame,ended,pitch,memory=new PracticeMemory()){this.memory=memory;this.sound=sound;this.frame=frame;this.ended=ended;this.pitch=pitch;this.inputSource="mac";this.inputBlockedUntil=0;this.clockHistory=[];this.epoch=0;this.armed=null;this.running=false;this.follower=new ScoreFollower();}
-  load(track,prefs,scoreId){this.stop();this.track=track;this.prefs=prefs;this.scoreId=scoreId;this.position=0;
+  constructor(sound,frame,ended,pitch,memory=new PracticeMemory()){this.memory=memory;this.sound=sound;this.frame=frame;this.ended=ended;this.pitch=pitch;this.inputSource="mac";this.inputBlockedUntil=0;this.clockHistory=[];this.epoch=0;this.warp=steadyTempo;this.armed=null;this.running=false;this.follower=new ScoreFollower();}
+  load(track,prefs,scoreId){this.stop();this.track=track;this.prefs=prefs;this.scoreId=scoreId;this.practiceScoreId=track.playBars?scoreId+"-written-repeats-v1":scoreId;this.position=0;this.loopCache=null;
     prefs.sensitivity=normalizeSensitivity(prefs.sensitivity);}
   prepareFollower(at,startingTempo){
     this.follower.finish?.();
     const useNeural=this.prefs.mode==="follow" && this.prefs.algorithm==="neural";
-    this.follower=useNeural ? new NeuralFollower(this.memory,this.scoreId) : new ScoreFollower();
+    this.follower=useNeural ? new NeuralFollower(this.memory,this.practiceScoreId) : new ScoreFollower();
     this.follower.sensitivity=this.prefs.sensitivity;
     this.follower.reset(this.track.solo,at,this.bounds()[1],this.prefs.tempo,startingTempo);
   }
@@ -125,11 +132,19 @@ export class Transport{
       this.setClock(this.positionAt(now),now,this.liveTempo);
     }
   }
-  bounds(){const {bars,total}=this.track,p=this.prefs;return p.loop?[bars[p.from-1].start,bars[p.to-1].end]:[0,total];}
+  bounds(){
+    const {bars,total}=this.track,p=this.prefs;
+    if(!p.loop)return [0,total];
+    if(this.loopCache?.from===p.from&&this.loopCache?.to===p.to)return this.loopCache.bounds;
+    const start=playbackBar(this.track,p.from-1);
+    const end=start&&playbackBar(this.track,p.to-1,start.start);
+    const bounds=start&&end&&end.end>start.start?[start.start,end.end]:[0,total];
+    this.loopCache={from:p.from,to:p.to,bounds};return bounds;
+  }
   setClock(beat,time,tempo,error=0){
     if(this.running&&this.anchorTime!=null&&time>=this.anchorTime){
       this.clockHistory.push({anchorBeat:this.anchorBeat,anchorTime:this.anchorTime,
-        liveTempo:this.liveTempo,adjustment:this.adjustment});
+        liveTempo:this.liveTempo,adjustment:this.adjustment,warp:this.warp});
       while(this.clockHistory.length>64||time-this.clockHistory[0].anchorTime>2&&this.clockHistory.length>1&&
         time-this.clockHistory[1].anchorTime>1)this.clockHistory.shift();
     }
@@ -140,14 +155,14 @@ export class Transport{
     if(!this.running)return this.position||0;
     const clock=time>=this.anchorTime?this:
       (this.clockHistory.findLast(c=>c.anchorTime<=time)??this.clockHistory[0]??this);
-    const elapsed=Math.max(0,time-clock.anchorTime)*clock.liveTempo/60;
+    const elapsed=clock.warp.inverse(clock.anchorBeat,Math.max(0,time-clock.anchorTime)*clock.liveTempo/60);
     const corrected=elapsed+clock.adjustment*Math.min(1,elapsed/adjustmentSpan);
     return Math.min(clock.anchorBeat+corrected,this.bounds()[1]);
   }
   timeAt(beat){
     const delta=beat-this.anchorBeat, adjustedSpan=adjustmentSpan+this.adjustment;
     const elapsed=delta<=adjustedSpan ? delta*adjustmentSpan/adjustedSpan : delta-this.adjustment;
-    return this.anchorTime+elapsed*60/this.liveTempo;
+    return this.anchorTime+this.warp.elapsed(this.anchorBeat,elapsed)*60/this.liveTempo;
   }
   reset(at,t){this.motionWitness?.segment(this.running?"jump":"start");this.position=at;this.setClock(at,t,this.prefs.tempo);
     this.clockHistory=[];this.phoneCutoff=this.sound.ctx?.currentTime??t;this.acceptedOnset=null;
@@ -159,8 +174,12 @@ export class Transport{
     if(record&&this.inputSource==="phone")throw Error("Phone mic sends note events only. Select Mac / wired mic to record audio.");
     if(record||(this.prefs.mode==="follow"&&this.inputSource==="mac"))await this.openMacInput();
     if(ticket!==this.epoch)return;
-    const pitches=this.track.events.filter(e=>e.lane!=="click"&&this.lanePlays(e.lane)).map(e=>e.pitch+this.prefs.transpose);
-    await Promise.race([this.sound.warm(pitches),new Promise(r=>setTimeout(r,250))]);if(ticket!==this.epoch)return;
+    this.instruments={guide:laneInstrument(this.prefs,"guide"),piano:laneInstrument(this.prefs,"piano")};
+    this.warp=tempoVariation(this.prefs.tempoVariationMode,this.prefs.tempoChaos);
+    const pitches={guide:[],piano:[]};
+    for(const e of this.track.events)if(e.lane!=="click"&&this.lanePlays(e.lane))pitches[e.lane].push(e.pitch+this.prefs.transpose);
+    await Promise.race([Promise.all(Object.entries(pitches).map(([lane,notes])=>this.sound.warm(notes,this.instruments[lane]))),
+      new Promise(r=>setTimeout(r,850))]);if(ticket!==this.epoch)return;
     const [lo,hi]=this.bounds(),pos=this.position||0;
     if(record)this.sound.startRecording(meta,save);
     const start=pos<lo||pos>=hi-.0001?lo:pos,now=this.sound.ctx.currentTime;
@@ -257,8 +276,9 @@ export class Transport{
       // Skip both rendering and the echo witness for silent piano notes.
       // The follower and score clock still run, as does the optional click.
       if(!this.lanePlays(e.lane))continue;
-      const pitch=e.pitch+this.prefs.transpose,duration=Math.max(.04,Math.min(e.duration,end-e.beat)*60/this.liveTempo*.96);
-      this.sound.voice(pitch,t,duration,e.strength*(e.lane==="guide"?this.sound.guide:this.dynamic),e.lane);
+      const pitch=e.pitch+this.prefs.transpose,beats=Math.min(e.duration,end-e.beat);
+      const duration=Math.max(.04,(this.warp.amount?this.timeAt(e.beat+beats)-this.timeAt(e.beat):beats*60/this.liveTempo)*.96);
+      this.sound.voice(pitch,t,duration,e.strength*(e.lane==="guide"?this.sound.guide:this.dynamic),e.lane,this.instruments?.[e.lane]??laneInstrument(this.prefs,e.lane));
       if(follow&&e.lane==="piano")this.motionWitness?.piano(pitch,t,duration);
     }this.position=at;this.frame(at);
   }
@@ -271,5 +291,9 @@ export class Transport{
     else this.follower.base=this.follower.tempo=n;
   }
   stop(capture=true){if(this.running||this.armed)this.motionWitness?.segment("stop");this.armed=null;this.epoch++;if(capture&&this.running)this.position=this.positionAt(this.sound.ctx.currentTime);this.running=false;clearInterval(this.timer);this.follower.finish?.();this.sound.stopRecording();this.sound.closeInput();this.sound.hush();}
-  currentBar(){return this.track?barAt(this.track.bars,this.position||0):0;}
+  currentBar(){
+    if(!this.track)return 0;
+    const bars=this.track.playBars??this.track.bars,idx=barAt(bars,this.position||0);
+    return bars[idx]?.scoreIndex??idx;
+  }
 }

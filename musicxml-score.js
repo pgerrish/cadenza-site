@@ -35,12 +35,38 @@ function tempoMark(element){
   const met=child(child(element,"direction-type"),"metronome");
   return (beatUnits[value(met,"beat-unit")]||0)*(2-2**(-children(met,"beat-unit-dot").length))*Number(value(met,"per-minute"))||0;
 }
+const writtenTypes=new Set(["whole","half","quarter","eighth","16th","32nd","64th","128th"]);
+function printedNote(el,voice){
+  const type=value(el,"type"),stem=value(el,"stem");
+  const beams={};
+  for(const b of children(el,"beam")){
+    const level=Number(b.attrs.number||1);
+    if(Number.isInteger(level)&&level>=1&&level<=5&&["begin","continue","end","forward hook","backward hook"].includes(b.text))beams[level]=b.text;
+  }
+  const slurs=children(child(el,"notations"),"slur").flatMap(s=>{
+    if(!["start","stop","continue"].includes(s.attrs.type))return [];
+    const number=Number(s.attrs.number||1);
+    if(!Number.isInteger(number)||number<1||number>16)return [];
+    return [{type:s.attrs.type,number,placement:s.attrs.placement==="below"||s.attrs.placement==="above"?s.attrs.placement:null}];
+  });
+  return {voice,...(writtenTypes.has(type)?{type,dots:Math.min(3,children(el,"dot").length)}:{}),
+    ...(stem==="up"||stem==="down"?{stem}:{}),beams,slurs};
+}
+function printedBarline(el){
+  const location=el.attrs.location||"right",repeatNode=child(el,"repeat"),repeat=repeatNode?.attrs.direction,ending=child(el,"ending");
+  if(location!=="left"&&location!=="right")return null;
+  const number=ending?.attrs.number?.trim()||"",type=ending?.attrs.type;
+  const times=repeat==="backward"&&repeatNode.attrs.times!=null?Number(repeatNode.attrs.times):null;
+  return {location,...(["forward","backward"].includes(repeat)?{repeat}:{}),
+    ...(Number.isSafeInteger(times)&&times>=1?{times}:{}),
+    ...(/^[0-9, .–-]{1,24}$/.test(number)&&/\d/.test(number)&&["start","stop","discontinue"].includes(type)?{ending:{number,type}}:{})};
+}
 function readPart(part){
   let divisions=1,meter=[4,4],count=1,bpm=0,grace=0;
   const keys={},clefs={},shifts={},hidden={},voices=new Map(),bars=[];
   for(const m of part.bars){
-    let cursor=0,extent=0,previousOnset=0;
-    const events=[],shiftChanges={},initialShifts={...shifts};
+    let cursor=0,extent=0,previousOnset=0,pageBreak=false,systemBreak=false;
+    const events=[],barlines=[],shiftChanges={},initialShifts={...shifts};
     for(const el of m.children){
       if(el.name==="attributes"){
         if(child(el,"divisions")){
@@ -70,6 +96,10 @@ function readPart(part){
           (shiftChanges[num]??=[]).push({beat:round(cursor),offset});
         }
         for(const s of children(el,"staff-details"))if(s.attrs["print-object"])hidden[s.attrs.number||"all"]=s.attrs["print-object"]==="no";
+      }else if(el.name==="print"){
+        pageBreak||=truthy(el.attrs["new-page"]);systemBreak||=truthy(el.attrs["new-system"]);
+      }else if(el.name==="barline"){
+        const b=printedBarline(el);if(b)barlines.push(b);
       }else if(el.name==="direction"||el.name==="sound"){
         if(!bpm)bpm=tempoMark(el);
       }else if(el.name==="backup"||el.name==="forward"){
@@ -92,7 +122,7 @@ function readPart(part){
           const pitch=readPitch(spelling).midi,shift=staffValue(shifts,staff,0);
           if(pitch+shift<0||pitch+shift>127)throw Error("A transposed note is outside the playable range.");
           const ties=[...children(el,"tie"),...children(child(el,"notations"),"tied")];
-          events.push({staff,voice,beat:round(beat),duration:round(duration),pitch,spelling,tied:ties.some(t=>["stop","continue"].includes(t.attrs.type))});
+          events.push({staff,voice,beat:round(beat),duration:round(duration),pitch,spelling,notation:printedNote(el,voice),tied:ties.some(t=>["stop","continue"].includes(t.attrs.type))});
           if(!voices.has(staff))voices.set(staff,new Set());voices.get(staff).add(voice);
         }
         if(!chord){previousOnset=beat;cursor=beat+duration;}
@@ -100,8 +130,8 @@ function readPart(part){
       }
     }
     if(count>64)throw Error("This score declares too many staves.");
-    bars.push({number:m.attrs.number,implicit:truthy(m.attrs.implicit),width:Number(m.attrs.width)||0,meter,
-      keys:{...keys},clefs:{...clefs},hidden:{...hidden},initialShifts,shiftChanges,events,extent:round(extent)});
+    bars.push({number:m.attrs.number,implicit:truthy(m.attrs.implicit),pageBreak,systemBreak,width:Number(m.attrs.width)||0,meter,
+      keys:{...keys},clefs:{...clefs},hidden:{...hidden},initialShifts,shiftChanges,events,barlines,extent:round(extent)});
   }
   return {...part,bars,count,bpm,grace,voices};
 }
@@ -193,25 +223,33 @@ export function musicXMLDraft(doc,map,fileName,{voice="",pair=false}={}){
   Object.assign(settings,{title:doc.title,composer:doc.composer,instrument:source.part.name,bpm:Math.max(25,Math.min(240,Math.round(doc.bpm)))});
   let reduced=false;
   const measures=order.map((indices,index)=>{
-    const sb=source.part.bars[indices.solo],text={},shifts={};
-    let extent=0;
+    const sb=source.part.bars[indices.solo],text={},shifts={},pianoClefs={},noteNotation={},barlines={};
+    let extent=0,pageBreak=false,systemBreak=false;
     for(const role of parts){
       const src=lanes[role];
       if(!src){text[role]="";continue;}
       const b=src.part.bars[indices[role]],notes=b.events.filter(n=>n.staff===src.staff&&(role!=="solo"||!voice||n.voice===voice));
-      extent=Math.max(extent,b.extent);
+      extent=Math.max(extent,b.extent);pageBreak||=b.pageBreak;systemBreak||=b.systemBreak;
+      if(role!=="solo"&&b.clefs[src.staff])pianoClefs[role]=b.clefs[src.staff];
       const initial=staffValue(b.initialShifts,src.staff,0);
       const changes=[...(b.shiftChanges.all||[]),...(b.shiftChanges[src.staff]||[])].sort((a,b)=>a.beat-b.beat);
       if(initial||changes.length)shifts[role]=[{beat:0,offset:initial},...changes];
       const line=role==="solo"?soloLine(notes):notes;
       if(role==="solo"&&(line.length<notes.length||line.some(n=>notes.find(q=>q.beat===n.beat&&q.pitch===n.pitch)?.duration>n.duration+epsilon)))reduced=true;
       text[role]=lineText(line);
+      noteNotation[role]=line.map(({beat,duration,pitch,notation})=>({beat,duration,pitch,notation}));
+      for(const mark of b.barlines){
+        const edge=barlines[mark.location]??={};
+        if(mark.repeat&&!edge.repeat)edge.repeat=mark.repeat;
+        if(mark.repeat===edge.repeat&&mark.times!=null&&edge.times==null)edge.times=mark.times;
+        if(mark.ending&&!edge.ending)edge.ending=mark.ending;
+      }
     }
     const full=sb.meter[0]*4/sb.meter[1];
     const pickup=sb.implicit||!index&&extent>0&&extent<full-epsilon;
     const length=round(pickup&&extent?extent:Math.max(full,extent));
     if(length>64)throw Error("Measure "+(index+1)+" exceeds the 64-beat rehearsal limit. Check its duration in Audiveris.");
-    return {number:sb.number,length,meter:sb.meter,fifths:staffValue(sb.keys,source.staff,0),clef:sb.clefs[source.staff]||"treble",text,shifts};
+    return {number:sb.number,length,meter:sb.meter,fifths:staffValue(sb.keys,source.staff,0),clef:sb.clefs[source.staff]||"treble",text,shifts,pianoClefs,noteNotation,barlines,pageBreak,systemBreak};
   });
   if(!measures.some(m=>m.text.solo))throw Error("The selected solo voice contains no pitched notes.");
   if(!measures.some(m=>m.text.right||m.text.left))throw Error("The selected piano staves contain no pitched notes.");

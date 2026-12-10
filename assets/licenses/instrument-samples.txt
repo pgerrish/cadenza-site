@@ -1,0 +1,22 @@
+Cadenza optional instrument recordings
+======================================
+
+Violin: bow-sustained solo violin, soft vibrato layer, from Versilian Studios
+Chamber Orchestra 2: Community Edition by Versilian Studios / Sam Gossner.
+Original collection: https://vis.versilstudios.com/vsco-community.html
+Source: https://github.com/sgossner/VSCO-2-CE/tree/440300901dfe9275fd84e0b7763af1f8443ae62e/Strings/Solo%20Violin/Arco%20Vib
+License: CC0 1.0 Universal: https://creativecommons.org/publicdomain/zero/1.0/
+
+Lyrical piano: Salamander Grand Piano v3 by Alexander Holm, medium-soft v5
+layer. Original collection: https://archive.org/details/SalamanderGrandPianoV3
+Source: https://github.com/sfzinstruments/SalamanderGrandPiano/tree/3382bf9496bba2486f5ab0de55a264d1dfc38404/Samples
+License: Creative Commons Attribution 3.0 Unported:
+https://creativecommons.org/licenses/by/3.0/
+
+Both collections: selected pitch anchors; trimmed initial quiet recording
+lead, level matched individual notes, applied a short endpoint fade, and
+encoded MP3 for fast browser loading. Seven outlying anchors were pitch-
+corrected; A7 and C8 piano samples also have subharmonic rumble removed.
+Violin is mono; piano retains stereo.
+No original SFZ mapping code redistributed. Existing Percussive piano is
+unchanged and has separate license notices.

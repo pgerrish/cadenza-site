@@ -16,3 +16,9 @@ The Linux Libertine files have been subset for the studio. The clefs, rests,
 and accidentals in glyphs.js are outlines extracted from Noto Music.
 
 Font license: OFL-1.1.txt
+
+Violin: VS Chamber Orchestra 2 Community Edition, Versilian Studios (CC0).
+Lyrical piano: Salamander Grand Piano V3 by Alexander Holm (CC BY 3.0).
+Cadenza selected a subset of roots, trimmed and normalized the recordings,
+and converted them to MP3. Details and source links: instrument-samples.txt.
+Full license copies: VSCO-LICENSE.txt and Salamander-LICENSE.txt.

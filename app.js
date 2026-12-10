@@ -1,13 +1,15 @@
 import {scores} from "./scores.js";
 import {importedScores} from "./import-score.js";
 import {mountImport} from "./import-ui.js";
-import {clamp,timeline,barAt,pitchName,durationText} from "./music.js";
+import {clamp,timeline,barAt,playbackBar,restorePlaybackPosition,pitchName,durationText} from "./music.js";
 import {PhoneMic} from "./phone-mic.js";
 import {PhoneMotion} from "./phone-motion.js";
 import {GestureObserver} from "./gesture-observer.js";
 import {MotionRehearsal} from "./motion-rehearsal.js";
 import {mountPhonePanel} from "./phone-ui.js";
 import {Sound,Transport} from "./audio.js";
+import {instruments,laneInstrument} from "./instruments.js";
+import {chaosPercent,heartbeatPercent,maxChaosPercent} from "./tempo-variation.js";
 import {defaultSensitivity,normalizeSensitivity} from "./follower.js";
 import {PracticeMemory,minNotes,maxPasses} from "./practice-memory.js";
 import {engrave} from "./notation.js";
@@ -24,6 +26,14 @@ let sensitivity=normalizeSensitivity(read("tempo-sensitivity",defaultSensitivity
 const dialogs=createDialogs(sound),player=new Transport(sound,onFrame,finished,onPitch,practiceMemory);
 practiceMemory.onChange=id=>{if(id===score?.id)updateMemoryStatus();};
 const main=$("#main");
+let darkTheme=read("color-theme","light")==="dark";
+function setTheme(dark){
+  darkTheme=dark;
+  document.documentElement.dataset.theme=dark?"dark":"light";
+  document.querySelector('meta[name="theme-color"]')?.setAttribute("content",dark?"#161a24":"#f7f8fb");
+  $("#theme-toggle").setAttribute("aria-pressed",dark);
+}
+setTheme(darkTheme);
 let page="library",score=null,prefs=null,query="",instrument="",view=read("view","grid")==="list"?"list":"grid";
 let width=0,observer,activeBar=-1,activeNote=null,lastTime=-1,matchAt=0,pitchAt=0,busy=false,attempt=0,routeId=0,toastTimer;
 let takes=[],urls=[],leaveImport;
@@ -96,15 +106,17 @@ function sidebar(){
 }
 function preferences(s){
   const p=read("score-"+s.id,{})||{},n=s.bars.length,from=clamp(Number(p.from)||1,1,n);
-  return {algorithm,sensitivity,tempo:clamp(Math.round(Number(p.tempo)||s.bpm),25,240),transpose:clamp(Math.round(Number(p.transpose)||0),-12,12),mode:p.mode==="follow"?"follow":"listen",click:!!p.click,mutePiano:p.mutePiano===true,waitForNote:p.waitForNote===true,loop:!!p.loop,
-    from,to:clamp(Number(p.to)||Math.min(4,n),from,n),position:Number(p.position)||0,annotations:p.annotations&&typeof p.annotations==="object"?p.annotations:{}};
+  return {algorithm,sensitivity,tempo:clamp(Math.round(Number(p.tempo)||s.bpm),25,240),transpose:clamp(Math.round(Number(p.transpose)||0),-12,12),scoreView:p.scoreView==="full"?"full":"solo",mode:p.mode==="follow"?"follow":"listen",click:!!p.click,mutePiano:p.mutePiano===true,waitForNote:p.waitForNote===true,loop:!!p.loop,
+    soloInstrument:laneInstrument(p,"guide"),accompanimentInstrument:laneInstrument(p,"piano"),
+    tempoVariationMode:p.tempoVariationMode==="heartbeat"?"heartbeat":"chaos",tempoChaos:chaosPercent(p.tempoChaos),
+    from,to:clamp(Number(p.to)||Math.min(4,n),from,n),position:restorePlaybackPosition(tracks.get(s.id),p.position,p.playbackOrderVersion),annotations:p.annotations&&typeof p.annotations==="object"?p.annotations:{}};
 }
-function persist(){if(score&&prefs){prefs.position=player.position||0;write("score-"+score.id,prefs);}}
+function persist(){if(score&&prefs){prefs.position=player.position||0;prefs.playbackOrderVersion=1;write("score-"+score.id,prefs);}}
 function stop(){attempt++;busy=false;player.stop();persist();if(page==="score")controls();}
 function releaseURLs(){urls.forEach(u=>URL.revokeObjectURL(u));urls=[];}
 function route(){
   leaveImport?.();leaveImport=null;stop();dialogs.close();observer?.disconnect();releaseURLs();routeId++;query="";instrument="";
-  document.body.classList.remove("focus-mode");setDrawer(false);
+  restoreFocusControls();document.body.classList.remove("focus-mode");setDrawer(false);
   const [first,id]=location.hash.slice(1).split("/");score=first==="score"?byId.get(id)||null:null;page=score?"score":(Object.hasOwn(screenNames,first)?first:"library");
   motionRehearsal.selectScore(score?.id||null);
   if(score){
@@ -142,10 +154,20 @@ function mark(id){
   if(score)controls();else{cards();$(`.card-save[data-id="${id}"]`)?.focus({preventScroll:true});}if(!durable)notify("Saved scores are available for this session only.");
 }
 function reader(){
-  const s=score;
-  main.innerHTML=`<div class="reader"><div class="page-head"><div><h1>${esc(s.title)}</h1><p>${s.composer?esc(s.composer)+' <span class="dot">·</span> ':""}${labelInstrument(s)}</p></div><div class="reader-actions"><button class="btn" id="save-reader" data-act="save" data-id="${s.id}"></button><button class="icon-btn" data-act="focus" aria-label="Toggle focus view" title="Focus view" aria-pressed="false">${icon("expand",17)}</button></div></div>
+  const s=score,warning=tracks.get(s.id).repeatWarning;
+  main.innerHTML=`<div class="reader"><div class="page-head"><div><h1>${esc(s.title)}</h1><p>${s.composer?esc(s.composer)+' <span class="dot">·</span> ':""}${labelInstrument(s)}</p></div><div class="reader-actions"><button class="btn" id="save-reader" data-act="save" data-id="${s.id}"></button><button class="icon-btn" data-act="focus" aria-label="Toggle page-by-page Focus mode" title="Focus mode" aria-pressed="false">${icon("expand",17)}<span class="focus-label">Focus</span></button></div></div>
+    <nav id="focus-toolbar" aria-label="Focus controls" hidden>
+      <div class="focus-main-tools">
+        <div id="focus-mode-tools" class="focus-group"></div><div id="focus-score-tools" class="focus-group"></div>
+        <div id="focus-input-tools" class="focus-group"></div><div id="focus-playback-tools" class="focus-group"></div>
+        <div class="focus-follow-tools"><button type="button" id="focus-follow-button" class="btn" popovertarget="focus-follow-panel" hidden>Follow settings</button></div>
+      </div><div class="focus-group focus-layout-tools">
+        <label class="focus-placement"><span class="sr-only">Toolbar position</span><select id="focus-placement" title="Toolbar position"><option value="top">Top bar</option><option value="left">Left bar</option></select></label>
+        <button id="focus-exit" type="button" data-act="exit-focus" title="Exit focus mode (Esc)" aria-label="Exit focus mode">Exit Focus</button>
+      </div>
+    </nav><div id="focus-follow-panel" popover aria-label="Follow settings"></div>
     <div class="mode-tools"><div class="segment modes" aria-label="Accompaniment mode"><button data-act="listen">${icon("headphones",15)} Listen</button><button data-act="follow">${icon("mic",15)} Follow me</button></div>
-    <div class="tool-end"><button class="btn" data-act="transpose" id="transpose-btn" aria-label="Transpose score and audio"></button><button class="icon-btn" data-act="annotate" aria-label="Annotate selected measure" title="Annotate measure">${icon("pencil",15)}</button></div></div>
+    <div class="tool-end"><button class="btn" data-act="instruments" id="instruments-open" aria-haspopup="dialog">Instruments</button><button class="btn" data-act="transpose" id="transpose-btn" aria-label="Transpose score and audio"></button><button class="icon-btn" data-act="annotate" aria-label="Annotate selected measure" title="Annotate measure">${icon("pencil",15)}</button></div></div>
     <div class="follower-options" id="follower-options" hidden>
       <label for="follow-algorithm">Following algorithm</label>
       <span class="select-wrap"><select id="follow-algorithm"><option value="classic">Exponential smoothing (EWMA)</option><option value="neural">Neural Kalman</option></select>${icon("chevron",13)}</span>
@@ -153,13 +175,19 @@ function reader(){
       <label><input type="checkbox" id="wait-first-note"> Wait for first note</label>
       <span id="memory-status" role="status" hidden></span><button class="text-btn" data-act="practice-memory" hidden>${icon("info",14)} Practice memory</button>
     </div>
-    <section class="sheet" aria-label="Interactive solo part"><div class="sheet-head"><h2>${esc(s.title)}</h2><p>${esc(s.composer)}</p></div><div class="sheet-labels"><strong>${esc(s.instrument)} · Solo part</strong><span id="sheet-tempo"></span></div><div id="staves"></div><footer class="sheet-footer"><span>${esc(s.edition)}</span>${s.imported?`<a class="text-btn" href="#import/${s.id}">${icon("pencil",14)} Review ${s.sourceFormat==="musicxml"?"MusicXML":"PDF"} import</a>`:""}<button class="text-btn" data-act="edition">${icon("info",14)} Edition</button></footer></section>
+    ${warning?`<p class="repeat-warning" role="status">${esc(warning)}</p>`:""}
+    <section class="sheet" aria-label="Interactive score"><div class="sheet-head"><h2>${esc(s.title)}</h2><p>${esc(s.composer)}</p></div><div class="sheet-labels"><div class="segment score-views" role="group" aria-label="Score display"><button type="button" data-act="solo-score">Solo part</button><button type="button" data-act="full-score">Solo + piano</button></div><span id="sheet-tempo"></span></div><div id="staves" tabindex="-1"></div><span id="focus-page-count" class="sr-only" aria-live="polite" hidden></span><footer class="sheet-footer"><span>${esc(s.edition)}</span>${s.imported?`<a class="text-btn" href="#import/${s.id}">${icon("pencil",14)} Review ${s.sourceFormat==="musicxml"?"MusicXML":"PDF"} import</a>`:""}<button class="text-btn" data-act="edition">${icon("info",14)} Edition</button></footer></section>
     <div class="transport" role="region" aria-label="Playback controls"><div class="transport-row"><div class="transport-main"><button class="icon-btn" data-act="restart" aria-label="Return to start" title="Return to start">${icon("start",16)}</button><button class="btn primary play-btn" data-act="play" id="play"></button><button class="btn record" data-act="record" id="record"></button><div class="readout"><strong id="bar"></strong><small id="time"></small></div></div><div class="transport-more"><div class="tempo-box"><button data-act="slower" aria-label="Decrease tempo">${icon("minus",13)}</button><button data-act="tempo" id="tempo-btn" title="Set tempo"></button><button data-act="faster" aria-label="Increase tempo">${icon("plus",13)}</button></div><button class="btn" data-act="loop" id="loop-btn">${icon("loop",15)} Loop</button><button class="icon-btn" data-act="click" id="click-btn" aria-label="Metronome click" title="Metronome click">${icon("metronome",16)}</button></div></div>
     <div class="feedback" id="feedback" hidden>
       <div class="sensitivity-control"><div class="sensitivity-label"><label for="tempo-sensitivity">Tempo sensitivity</label><output id="sensitivity-value" for="tempo-sensitivity"></output></div>
         <div class="sensitivity-range"><span>Hold tempo</span><input id="tempo-sensitivity" type="range" min="0" max="100" step="1" title="50% gives the original response"><span>Follow closely</span></div>
       </div><div class="follow-readings"><span id="follow-status"></span><strong id="pitch-report"></strong></div>
     </div></div></div>`;
+  $("#focus-placement").value=focusPlacement;
+  $("#focus-placement").onchange=e=>{
+    focusPlacement=e.currentTarget.value==="left"?"left":"top";
+    applyFocusPlacement();write("focus-toolbar-placement",focusPlacement);
+  };
   $("#follow-algorithm").onchange=e=>{
     algorithm=e.target.value==="neural"?"neural":"classic";
     player.setAlgorithm(algorithm);write("follow-algorithm",algorithm);persist();controls();
@@ -178,21 +206,117 @@ function reader(){
     sensitivity=prefs.sensitivity;write("tempo-sensitivity",sensitivity);
     if(wasHeld!==(sensitivity===0)){matchAt=0;controls();}else updateSensitivity();
   };
-  width=0;observer=new ResizeObserver(()=>draw());observer.observe($("#staves"));draw(true);controls();
+  width=0;observer=new ResizeObserver(()=>draw());observer.observe($("#staves"));observer.observe($(".transport"));draw(true);controls();
+}
+let focusPages=[],shownPage=-1,focusHeight=0;
+let focusPlacement=read("focus-toolbar-placement","top")==="left"?"left":"top";
+const focusHomes=[];
+function moveFocusControl(selector,container){
+  const control=$(selector),home=document.createComment("Focus control home");
+  control.before(home);$(container).append(control);focusHomes.push([home,control]);
+}
+function restoreFocusControls(){
+  const panel=$("#focus-follow-panel");
+  if(typeof panel?.hidePopover==="function"&&panel.matches(":popover-open"))panel.hidePopover();
+  for(const [home,control] of focusHomes.splice(0).reverse())home.replaceWith(control);
+}
+function applyFocusPlacement(){
+  document.body.dataset.focusPlacement=focusPlacement;
+  if(inFocus())draw(true);
+}
+const inFocus=()=>document.body.classList.contains("focus-mode");
+function paginate(el,height){
+  let used=0,page=null;
+  for(const svg of [...el.children]){
+    const svgHeight=svg.viewBox.baseVal.height,svgWidth=svg.viewBox.baseVal.width;
+    const rendered=Math.min(height,Math.ceil(svgHeight*el.clientWidth/svgWidth));
+    if(!page||svg.dataset.pageBreak||(used&&used+rendered>height)){
+      const element=document.createElement("div"),start=Number(svg.dataset.systemStart);
+      element.className="score-page";element.hidden=true;
+      page={element,start};focusPages.push(page);el.append(element);used=0;
+    }
+    svg.style.maxHeight=height+"px";
+    page.element.append(svg);used+=rendered;
+  }
+}
+function showFocusPage(writtenIndex){
+  if(!inFocus()||!focusPages.length)return;
+  let next=0;
+  for(let i=1;i<focusPages.length&&focusPages[i].start<=writtenIndex;i++)next=i;
+  if(next===shownPage)return;
+  if(shownPage>=0)focusPages[shownPage].element.hidden=true;
+  shownPage=next;focusPages[next].element.hidden=false;
+  $("#focus-page-count").textContent="Page "+(next+1)+" of "+focusPages.length;
+}
+function turnPage(offset){
+  if(!inFocus()||busy||player.running||player.armed)return;
+  const i=shownPage+offset,next=focusPages[i];
+  if(!next)return;
+  const track=tracks.get(score.id),end=focusPages[i+1]?.start??track.bars.length;
+  for(let written=next.start;written<end;written++){
+    if(playbackBar(track,written,0)){seek(written,0);return;}
+  }
+  // An ending explicitly skipped on every pass can still be read by hand.
+  showFocusPage(next.start);
+}
+function setFocus(on){
+  const toggle=$('[data-act="focus"]'),toolbar=$("#focus-toolbar");
+  if(on===inFocus())return;
+  if(on){
+    for(const [selector,parent] of [
+      [".modes","#focus-mode-tools"],[".score-views","#focus-score-tools"],
+      ["#phone-open","#focus-input-tools"],[".audio-setup","#focus-input-tools"],["#instruments-open","#focus-input-tools"],
+      ["#follower-options","#focus-follow-panel"],["#feedback","#focus-follow-panel"],
+      [".transport","#focus-playback-tools"],["#theme-toggle",".focus-layout-tools"]
+    ])moveFocusControl(selector,parent);
+    toolbar.hidden=false;
+    document.body.classList.add("focus-mode");
+    $("#focus-follow-button").hidden=prefs.mode!=="follow";
+    applyFocusPlacement();window.scrollTo(0,0);
+    $("#staves").focus({preventScroll:true});
+  }else{
+    restoreFocusControls();toolbar.hidden=true;
+    document.body.classList.remove("focus-mode");draw(true);
+    $(".measure.current")?.scrollIntoView({block:"nearest",behavior:"instant"});
+    toggle.focus({preventScroll:true});
+  }
+  toggle.setAttribute("aria-pressed",on);
+  $("#focus-page-count").hidden=!on;
 }
 function draw(force=false){
-  const el=$("#staves");if(!el||!score)return;const w=Math.floor(el.clientWidth);if(w<15||(!force&&Math.abs(w-width)<3))return;
-  width=w;el.innerHTML=engrave(score,tracks.get(score.id),prefs.transpose,w,prefs.annotations);activeBar=-1;activeNote=null;lastTime=-1;onFrame(player.position||0);
+  const el=$("#staves");if(!el||!score)return;
+  const w=Math.floor(el.clientWidth),focus=inFocus(),height=focus?Math.floor(el.clientHeight):0;
+  if(w<15||focus&&height<15||(!force&&Math.abs(w-width)<3&&Math.abs(focusHeight-height)<3))return;
+  width=w;focusHeight=height;shownPage=-1;focusPages=[];
+  el.innerHTML=engrave(score,tracks.get(score.id),prefs.transpose,w,prefs.annotations,prefs.scoreView,{usePrintBreaks:focus});
+  if(focus)paginate(el,height);
+  activeBar=-1;activeNote=null;lastTime=-1;onFrame(player.position||0);
+}
+function scoreViewControls(){
+  for(const mode of ["solo","full"]){
+    const button=$(`[data-act="${mode}-score"]`),selected=prefs.scoreView===mode;
+    button.classList.toggle("selected",selected);button.setAttribute("aria-pressed",selected);
+  }
+}
+function setScoreView(mode){
+  if(mode===prefs.scoreView)return;
+  const current=$(".measure.current"),before=current?.getBoundingClientRect().top;
+  prefs.scoreView=mode;persist();scoreViewControls();draw(true);
+  const after=$(".measure.current")?.getBoundingClientRect().top;
+  // Keep the current measure near the same place when the extra staves reflow.
+  if(!inFocus()&&Number.isFinite(before)&&Number.isFinite(after)&&before>=0&&before<innerHeight)
+    window.scrollBy({top:after-before,behavior:"instant"});
 }
 function controls(){
   if(!score||!$("#play"))return;const on=saved.has(score.id),rec=!!sound.recorder;
-  const b=$("#save-reader");b.innerHTML=icon("bookmark",16)+`<span class="long">${on?"Saved":"Save score"}</span>`;b.classList.toggle("saved",on);b.setAttribute("aria-label",on?"Remove from saved scores":"Save score");b.setAttribute("aria-pressed",on);
+  scoreViewControls();const b=$("#save-reader");b.innerHTML=icon("bookmark",16)+`<span class="long">${on?"Saved":"Save score"}</span>`;b.classList.toggle("saved",on);b.setAttribute("aria-label",on?"Remove from saved scores":"Save score");b.setAttribute("aria-pressed",on);
   $("#play").innerHTML=icon(busy||player.armed?"close":player.running?"pause":"play",15)+(busy||player.armed?"Cancel":player.running?"Pause":"Play");
   $("#record").innerHTML=icon(rec?"stop":"record",14)+(rec?"Stop take":"Record");$("#record").classList.toggle("recording",rec);$("#record").disabled=busy||!!player.armed;
   $("#sheet-tempo").textContent=safeTempoWord()+"  ♩ = "+prefs.tempo;$("#tempo-btn").textContent=prefs.tempo+" ♩";
   $("#transpose-btn").innerHTML=`<span aria-hidden="true">♯♭</span><span class="long">Transpose</span>${prefs.transpose?(prefs.transpose>0?"+":"")+prefs.transpose:""}`;
   for(const v of ["listen","follow"]){const m=$(`[data-act="${v}"]`);m.classList.toggle("selected",prefs.mode===v);m.setAttribute("aria-pressed",prefs.mode===v);}
   $("#follower-options").hidden=prefs.mode!=="follow";
+  $("#focus-follow-button").hidden=prefs.mode!=="follow";
   $("#follow-algorithm").value=prefs.algorithm;$("#follow-algorithm").disabled=busy;
   const mute=$("#mute-piano");mute.checked=prefs.mutePiano;mute.disabled=busy||player.running||!!player.armed;
   const wait=$("#wait-first-note");wait.checked=prefs.waitForNote;wait.disabled=mute.disabled;
@@ -220,26 +344,27 @@ function updateMemoryStatus(){
   const neural=prefs.mode==="follow" && prefs.algorithm==="neural";
   status.hidden=!neural;$('[data-act="practice-memory"]').hidden=!neural;
   if(!neural)return;
-  const count=practiceMemory.records(score.id).length;
+  const count=practiceMemory.records(player.practiceScoreId).length;
   status.textContent=count
     ? count+" saved "+(count===1?"pass":"passes")+" for this score"
     : "Play "+minNotes+" consecutive matched notes to save your first pass.";
   if(practiceMemory.sessionOnly)status.textContent+=" · This tab only";
 }
 function memoryDialog(){
-  const count=practiceMemory.records(score.id).length;
+  const count=practiceMemory.records(player.practiceScoreId).length;
   dialogs.show("Practice memory",`<h3>${esc(score.title)}</h3><p>${count?count+" saved practice "+(count===1?"pass":"passes")+".":"Your first pass starts the timing profile."} The neural follower learns from up to ${maxPasses} recent passes on this score. A pass needs ${minNotes} consecutive, clearly matched notes.</p><p>Repeat a phrase to teach the piano where you linger or move ahead. Later passes use those timings and adjust to what you play today.</p><p>${practiceMemory.sessionOnly?"Practice memory is available for this tab only.":"Matched score positions and timing are saved in this browser."} Audio recording is a separate control.</p>${count?'<div class="modal-actions left"><button class="btn" id="forget-timing">Forget learned timing…</button></div>':""}`);
   const forget=$("#forget-timing");
   if(forget)forget.onclick=()=>{
     dialogs.show("Forget this score’s timing?",`<p>Remove the learned timing for ${esc(score.title)} from this browser? The next neural rehearsal will start fresh.</p><div class="modal-actions"><button class="btn" data-close>Keep timing</button><button class="btn primary" id="confirm-forget">Forget timing</button></div>`);
-    $("#confirm-forget").onclick=()=>{stop();const cleared=practiceMemory.clear(score.id);dialogs.close();controls();notify(cleared?"Learned timing cleared for this score.":"The browser could not clear all saved timing.");};
+    $("#confirm-forget").onclick=()=>{stop();const cleared=practiceMemory.clear(player.practiceScoreId);dialogs.close();controls();notify(cleared?"Learned timing cleared for this score.":"The browser could not clear all saved timing.");};
   };
 }
 function safeTempoWord(){return score.tempoWord||"Moderato";}
 function onFrame(at,force=false){
-  if(!score||!$("#bar"))return;const track=tracks.get(score.id),i=barAt(track.bars,at),bar=track.bars[i];
+  if(!score||!$("#bar"))return;const track=tracks.get(score.id),playBars=track.playBars??track.bars,bar=playBars[barAt(playBars,at)],i=bar.scoreIndex??bar.index;
+  showFocusPage(i);
   if(i!==activeBar||force){$(".measure.current")?.classList.remove("current");const el=$(`[data-measure="${i}"]`);el?.classList.add("current");
-    if(el&&player.running&&activeBar>=0&&i!==activeBar){const r=el.getBoundingClientRect(),lim=$(".transport").getBoundingClientRect().top;if(r.bottom>lim||r.top<6)el.scrollIntoView({block:"center",behavior:"instant"});}
+    if(!inFocus()&&el&&player.running&&activeBar>=0&&i!==activeBar){const r=el.getBoundingClientRect(),lim=$(".transport").getBoundingClientRect().top;if(r.bottom>lim||r.top<6)el.scrollIntoView({block:"center",behavior:"instant"});}
     activeBar=i;$("#bar").textContent="Measure "+(i+1)+" / "+track.bars.length;}
   const n=player.running?bar.notes.find(n=>n.beat<=at+.009&&n.beat+n.duration>at+.009&&n.pitch!=null):null,k=n?i+"-"+n.index:null;
   if(k!==activeNote||force){$(".written-note.sounding")?.classList.remove("sounding");if(k)$(`[data-note="${k}"]`)?.classList.add("sounding");activeNote=k;}
@@ -258,7 +383,7 @@ function onFrame(at,force=false){
     const message=problem+" · keeping tempo at "+Math.round(player.liveTempo)+" BPM";
     if($("#follow-status").textContent!==message)$("#follow-status").textContent=message;
   }else if(prefs.mode==="follow"&&prefs.sensitivity===0){
-    const held="Holding tempo at "+Math.round(player.running?player.liveTempo:prefs.tempo)+" BPM";
+    const held=(player.running&&player.warp.amount?"Base tempo ":"Holding tempo at ")+Math.round(player.running?player.liveTempo:prefs.tempo)+" BPM";
     if($("#follow-status").textContent!==held)$("#follow-status").textContent=held;
   }else if(player.running&&prefs.mode==="follow"&&(!player.follower.last||performance.now()-matchAt>1400)){
     const {entrance,last}=player.follower, tempo=Math.round(player.liveTempo)+" BPM";
@@ -285,7 +410,7 @@ async function play(record=false){
 }
 function finished(){persist();controls();notify("Reached the end of the score.");}
 function setTempo(n){if(!score||!Number.isFinite(n))return;player.retime(clamp(Math.round(n),25,240));persist();controls();}
-function seek(i){const b=tracks.get(score.id).bars[i];if(!b)return;if(prefs.loop&&(i+1<prefs.from||i+1>prefs.to)){prefs.loop=false;controls();}player.seek(b.start);persist();controls();}
+function seek(i,at=player.position||0){const b=playbackBar(tracks.get(score.id),i,at);if(!b)return;if(prefs.loop&&(i+1<prefs.from||i+1>prefs.to)){prefs.loop=false;controls();}player.seek(b.start);persist();controls();}
 async function recordings(){
   const v=routeId;const list=await listTakes();if(v!==routeId||page!=="recordings")return;takes=list;releaseURLs();
   main.innerHTML=`<div class="page-head"><div><h1>Recordings</h1><p>Listen back to practice takes saved in this browser.</p></div></div><div class="take-list">${list.length?list.map(t=>{
@@ -293,9 +418,56 @@ async function recordings(){
     return `<article class="take"><img src="${esc(coverFor(byId.get(t.scoreId)))}" alt=""><div class="take-info"><h3>${esc(t.title)}</h3><p>${esc(date)} · ${durationText(t.seconds)} · ${t.tempo} BPM</p></div><audio controls preload="metadata" src="${url}" aria-label="Play recording of ${esc(t.title)}"></audio><a class="icon-btn" href="${url}" download="${esc(t.title)}-${t.created}.${t.blob.type.includes("mp4")?"m4a":t.blob.type.includes("ogg")?"ogg":"webm"}" aria-label="Download recording" title="Download recording">${icon("down",16)}</a><button class="icon-btn" data-act="delete" data-id="${esc(t.id)}" aria-label="Delete recording" title="Delete recording">${icon("trash",16)}</button></article>`;}).join(""):empty("recordings","Your first take starts at the score","Open a score and press Record to capture your solo and the piano together.",'<a class="btn" href="#library">Open music library</a>')}</div>`;
 }
 
+function instrumentsModal(){
+  const canPreview=!player.running&&!player.armed&&!busy;
+  const select=(label,id,value)=>`<label class="field spaced" for="${id}">${label}<select id="${id}">${Object.values(instruments).map(i=>
+    `<option value="${i.id}" ${i.id===value?"selected":""}>${i.name}</option>`).join("")}</select></label>`;
+  let test=0,previewing=false;
+  dialogs.show("Instruments",`<p>Listen plays both parts. In Follow me, you play the solo and Cadenza plays the accompaniment.</p>
+    ${select("Solo / top line","solo-instrument",prefs.soloInstrument)}
+    ${select("Accompaniment / lower staves","accompaniment-instrument",prefs.accompanimentInstrument)}
+    ${canPreview?`<div class="modal-actions left"><button type="button" class="btn" id="test-solo">Preview solo sound</button>
+    <button type="button" class="btn" id="test-accompaniment">Preview accompaniment</button></div>`:
+    '<p>Sound changes take effect the next time you press Play.</p>'}
+    <p id="instrument-status" role="status"></p><details class="credits"><summary>Sample credits</summary>
+    <p>Samples are bundled and work without a third-party connection. <a href="./assets/licenses/audio.txt" target="_blank" rel="noopener">Audio credits and licenses</a></p></details>`,()=>{
+      test++;if(previewing)sound.hush();
+    });
+  for(const [id,setting] of [["solo","soloInstrument"],["accompaniment","accompanimentInstrument"]]){
+    const select=$(`#${id}-instrument`),button=$(`#test-${id}`);
+    select.onchange=()=>{prefs[setting]=select.value;persist();};
+    if(!button)continue;
+    button.onclick=async()=>{
+      const ticket=++test,status=$("#instrument-status"),choice=select.value,both=id==="accompaniment";
+      const notes=both?[48,60,64,67]:[67,69,72];
+      status.textContent="Loading sound…";
+      try{await sound.ready();if(ticket!==test)return;const samples=await sound.warm(notes,choice);if(ticket!==test)return;
+        previewing=true;sound.hush();const t=sound.ctx.currentTime+.025;
+        notes.forEach((note,n)=>sound.voice(note,t+n*(both?.075:.39),both?1.1:n===notes.length-1?.9:.37,.62,both?"piano":"guide",choice));
+        status.textContent=samples.every(Boolean)?"Playing "+instruments[choice].name+".":"Samples unavailable. Playing the built-in fallback.";
+      }catch(e){if(ticket===test)status.textContent=e.message;}
+    };
+  }
+}
 function tempoModal(){
-  dialogs.show("Practice tempo",`<div class="tool-number"><span id="temp-out">${prefs.tempo}</span> <small>BPM</small></div><label class="field">Quarter notes per minute<input type="range" id="score-tempo" min="25" max="240" value="${prefs.tempo}"></label><div class="modal-actions left"><button class="btn" id="tap">Tap tempo</button><button class="btn" id="restore">Restore ${score.bpm} BPM</button></div>`);
+  dialogs.show("Practice tempo",`<div class="tool-number"><span id="temp-out">${prefs.tempo}</span> <small>BPM</small></div><label class="field">Quarter notes per minute<input type="range" id="score-tempo" min="25" max="240" value="${prefs.tempo}"></label><div class="modal-actions left"><button class="btn" id="tap">Tap tempo</button><button class="btn" id="restore">Restore ${score.bpm} BPM</button></div>
+    <hr><h3>Tempo variation</h3>
+    <label class="field"><span class="field-row">Chaos amount <output id="chaos-value" for="tempo-chaos"></output></span><input type="range" id="tempo-chaos" min="0" max="${maxChaosPercent}" step=".05" value="${prefs.tempoChaos}" aria-describedby="tempo-variation-help"></label>
+    <div class="modal-actions left"><button class="btn" type="button" id="steady-tempo">Steady</button><button class="btn" type="button" id="healthy-heartbeat">Healthy heartbeat</button></div>
+    <p id="tempo-variation-help">Changes apply on the next Play. The heartbeat preset uses a fixed ±${heartbeatPercent}% of beat length and is inspired by <a href="https://doi.org/10.1038/20924" target="_blank" rel="noopener">research on healthy heartbeat variability</a>, not a medical calibration.</p>`);
   const set=n=>{setTempo(n);$("#temp-out").textContent=prefs.tempo;$("#score-tempo").value=prefs.tempo;};$("#score-tempo").oninput=e=>set(+e.target.value);$("#tap").onclick=taps(set);$("#restore").onclick=()=>set(score.bpm);
+  const slider=$("#tempo-chaos"),steady=$("#steady-tempo"),heart=$("#healthy-heartbeat");
+  const sync=()=>{
+    const h=prefs.tempoVariationMode==="heartbeat",v=h?heartbeatPercent:prefs.tempoChaos;
+    slider.value=v;
+    $("#chaos-value").textContent=h?`±${v.toFixed(2)}% · Heartbeat`:v?`±${v.toFixed(2)}%`:"Off";
+    slider.setAttribute("aria-valuetext",$("#chaos-value").textContent);
+    steady.classList.toggle("on",!h&&!v);steady.setAttribute("aria-pressed",!h&&!v);
+    heart.classList.toggle("on",h);heart.setAttribute("aria-pressed",h);
+  };
+  slider.oninput=()=>{prefs.tempoVariationMode="chaos";prefs.tempoChaos=chaosPercent(slider.value);persist();sync();};
+  steady.onclick=()=>{prefs.tempoVariationMode="chaos";prefs.tempoChaos=0;persist();sync();};
+  heart.onclick=()=>{prefs.tempoVariationMode="heartbeat";persist();sync();};sync();
 }
 function transposeModal(){
   dialogs.show("Transpose",`<p>The solo part, piano accompaniment, and microphone follower move together. The original key is ${esc(score.key)}.</p><label class="field spaced">Semitone shift<select id="shift">${Array.from({length:25},(_,i)=>i-12).map(n=>`<option value="${n}" ${n===prefs.transpose?"selected":""}>${n===0?"0 · Original key":(n>0?"+":"")+n+(Math.abs(n)===1?" semitone":" semitones")}</option>`).join("")}</select></label><div class="modal-actions"><button class="btn primary" id="apply-shift">Apply</button></div>`);
@@ -305,7 +477,7 @@ function loopModal(){
   const n=score.bars.length;
   dialogs.show("Loop measures",`<p>Repeat a passage between two measures.</p><form id="loop-form"><div class="two-fields spaced"><label class="field">First measure<input id="from" type="number" required min="1" max="${n}" step="1" value="${prefs.from}"></label><label class="field">Last measure<input id="to" type="number" required min="1" max="${n}" step="1" value="${prefs.to}"></label></div><div class="modal-actions">${prefs.loop?'<button type="button" class="btn" id="no-loop">Turn loop off</button>':""}<button class="btn primary" type="submit">${icon("loop",15)} ${prefs.loop?"Update loop":"Enable loop"}</button></div></form>`);
   const off=$("#no-loop"),to=$("#to"),from=$("#from");
-  const finish=on=>{prefs.loop=on;player.seek(on?tracks.get(score.id).bars[prefs.from-1].start:player.position||0);persist();controls();dialogs.close();};
+  const finish=on=>{prefs.loop=on;player.seek(on?playbackBar(tracks.get(score.id),prefs.from-1,0)?.start??player.bounds()[0]:player.position||0);persist();controls();dialogs.close();};
   if(off)off.onclick=()=>finish(false);
   to.oninput=from.oninput=()=>to.setCustomValidity("");
   $("#loop-form").onsubmit=e=>{e.preventDefault();const a=Number(from.value),b=Number(to.value);if(b<a){to.setCustomValidity("Choose an ending measure at or after the first.");to.reportValidity();return;}prefs.from=a;prefs.to=b;finish(true);};
@@ -335,9 +507,13 @@ function action(key,el){
     case "play":play();break;case "record":play(true);break;
     case "restart":player.seek(player.bounds()[0]);persist();controls();break;
     case "listen":case "follow":if(prefs.mode!==key){stop();prefs.mode=key;persist();controls();}break;
-    case "focus":el.setAttribute("aria-pressed",document.body.classList.toggle("focus-mode"));break;
+    case "solo-score":case "full-score":setScoreView(key==="full-score"?"full":"solo");break;
+    case "theme":setTheme(!darkTheme);write("color-theme",darkTheme?"dark":"light");break;
+    case "focus":setFocus(!inFocus());break;
+    case "exit-focus":setFocus(false);break;
     case "slower":setTempo(prefs.tempo-2);break;case "faster":setTempo(prefs.tempo+2);break;case "tempo":tempoModal();break;
     case "practice-memory":memoryDialog();break;case "click":prefs.click=!prefs.click;persist();controls();break;case "loop":loopModal();break;
+    case "instruments":instrumentsModal();break;
     case "transpose":transposeModal();break;case "annotate":annotate();break;case "edition":edition();break;case "delete":confirmRemoval(el.dataset.id);break;
   }
 }
@@ -347,15 +523,24 @@ document.addEventListener("click",e=>{const el=e.target.closest("[data-act]");if
   const bar=e.target.closest("[data-measure]");if(bar){seek(+bar.dataset.measure);return;}if(e.target.closest(".nav-link,.brand"))setDrawer(false);});
 document.addEventListener("keydown",e=>{
   if($("#phone-dialog").open)return;
-  if(e.key==="Escape"&&!$("#dialog").open){setDrawer(false);if(document.body.classList.contains("focus-mode"))$('[data-act="focus"]')?.click();return;}
+  const followPanel=$("#focus-follow-panel");
+  if(e.key==="Escape"&&typeof followPanel?.hidePopover==="function"&&followPanel.matches(":popover-open")){
+    e.preventDefault();followPanel.hidePopover();return;
+  }
+  if(e.key==="Escape"&&!$("#dialog").open){setDrawer(false);if(inFocus()){e.preventDefault();setFocus(false);}return;}
   if($("#dialog").open||e.ctrlKey||e.metaKey||e.altKey||e.target.closest("input,select,textarea,[contenteditable=true]"))return;
   if(e.key==="/"&&$("#search")){e.preventDefault();$("#search").focus();return;}
   const bar=e.target.closest("[data-measure]");if(bar&&(e.key==="Enter"||e.key===" ")){e.preventDefault();seek(+bar.dataset.measure);return;}
+  if(score&&inFocus()&&(e.key==="PageUp"||e.key==="PageDown")){
+    e.preventDefault();turnPage(e.key==="PageUp"?-1:1);return;
+  }
   if(!score||e.target.closest("button,a,audio"))return;
   if(e.code==="Space"){e.preventDefault();play();}else if(e.key==="ArrowLeft"||e.key==="ArrowRight"){e.preventDefault();seek(clamp(player.currentBar()+(e.key==="ArrowLeft"?-1:1),0,score.bars.length-1));}
 });
 document.addEventListener("play",e=>{if(e.target.tagName==="AUDIO")for(const a of $$("audio"))if(a!==e.target)a.pause();},true);
 window.addEventListener("storage",e=>{if(e.key?.startsWith("cadenza.neural.v1."))updateMemoryStatus();});
+window.addEventListener("resize",()=>{if(inFocus())draw();});
+window.visualViewport?.addEventListener("resize",()=>{if(inFocus())draw();});
 window.addEventListener("hashchange",route);window.addEventListener("pagehide",()=>{stop();phone.disconnect();dialogs.close();});
 document.addEventListener("visibilitychange",()=>{if(document.hidden){if(player.running||player.armed||busy)stop();if($("#dialog").open)dialogs.close();}});
 for(const piece of await importedScores())registerImport(piece);
