@@ -1,5 +1,9 @@
-import {scores} from "./scores.js";
-import {importedScores} from "./import-score.js";
+import {scores as factoryScores} from "./scores.js";
+import {backupData,loadStarterLibrary} from "./library-data.js";
+import {encodeLibraryZip} from "./library-zip.js";
+import {diskBackup} from "./library-disk.js";
+import {manageLibrary} from "./library-ui.js";
+import {importedScores,libraryReviews,mergeImported,deleteImported} from "./import-score.js";
 import {mountImport} from "./import-ui.js";
 import {clamp,timeline,barAt,playbackBar,restorePlaybackPosition,pitchName,durationText} from "./music.js";
 import {PhoneMic} from "./phone-mic.js";
@@ -17,6 +21,10 @@ import {icon,logo} from "./icons.js";
 import {read,write,saveTake,listTakes,removeTake} from "./storage.js";
 import {createDialogs,escapeHtml as esc,taps} from "./dialogs.js";
 const $=s=>document.querySelector(s),$$=s=>[...document.querySelectorAll(s)];
+const starter=await loadStarterLibrary(factoryScores);
+const scores=starter.pieces,builtInIds=new Set(scores.map(s=>s.id));
+const hidden=new Set(read("hidden-built-ins",[]).filter(id=>builtInIds.has(id)));
+const visible=s=>s&&!hidden.has(s.id);
 const byId=new Map(scores.map(s=>[s.id,s])),tracks=new Map(scores.map(s=>[s.id,timeline(s)]));
 const saved=new Set(read("saved",[])),recent=read("recent",[]),screenNames={library:"Music library",saved:"Saved scores",recordings:"Recordings",import:"Import score"};
 const sound=new Sound();sound.volume=clamp(Number(read("output",.82)),0,1);sound.guide=clamp(Number(read("guide",.76)),0,1);
@@ -26,6 +34,53 @@ let sensitivity=normalizeSensitivity(read("tempo-sensitivity",defaultSensitivity
 const dialogs=createDialogs(sound),player=new Transport(sound,onFrame,finished,onPitch,practiceMemory);
 practiceMemory.onChange=id=>{if(id===score?.id)updateMemoryStatus();};
 const main=$("#main");
+async function makeLibraryZip(){
+  const rows=await libraryReviews();
+  return encodeLibraryZip(backupData(rows,read("saved",[...saved]),read("hidden-built-ins",[...hidden])));
+}
+let lastDiskProblem="";
+const disk=diskBackup(makeLibraryZip,state=>{
+  libraryManager.diskStatus();
+  if(state.linked&&state.problem&&state.status!==lastDiskProblem)notify(state.status);
+  lastDiskProblem=state.problem?state.status:"";
+});
+const libraryManager=manageLibrary(dialogs,{
+  disk,makeZip:makeLibraryZip,scores:()=>[...scores],hidden:id=>hidden.has(id),
+  toggle(id){
+    if(!builtInIds.has(id))return false;
+    const hide=!hidden.has(id);
+    if(hide)hidden.add(id);else hidden.delete(id);
+    write("hidden-built-ins",[...hidden]);refreshLibrary();disk.changed();
+    return hide;
+  },
+  async remove(id){
+    if(!byId.get(id)?.imported)throw Error("Only a personal import can be deleted here.");
+    await deleteImported(id);
+    const index=scores.findIndex(s=>s.id===id);if(index>=0)scores.splice(index,1);
+    byId.delete(id);tracks.delete(id);saved.delete(id);write("saved",[...saved]);
+    const used=recent.indexOf(id);if(used>=0)recent.splice(used,1);write("recent",recent);
+    refreshLibrary();disk.changed();
+  },
+  async restore(data,sync=true){
+    const added=await mergeImported(data.scores);
+    added.forEach(registerImport);
+    for(const id of data.bookmarks)if(byId.has(id))saved.add(id);
+    for(const id of data.hidden)if(builtInIds.has(id))hidden.add(id);
+    write("saved",[...saved]);write("hidden-built-ins",[...hidden]);
+    refreshLibrary();if(sync)disk.changed();
+    return {added:added.length,skipped:data.scores.length-added.length};
+  },
+  async starter(ids){
+    const reviews=new Map((await libraryReviews()).map(row=>[row.id,row]));
+    return ids.map(id=>{
+      const item=reviews.get(id)??starter.custom.get(id);
+      if(item)return item;
+      if(builtInIds.has(id)&&!starter.custom.has(id))return {builtin:id};
+      throw Error("The editable score is no longer available. Reopen Manage library and try again.");
+    });
+  }
+});
+function refreshLibrary(){sidebar();if(page==="library"||page==="saved")library();}
 let darkTheme=read("color-theme","light")==="dark";
 function setTheme(dark){
   darkTheme=dark;
@@ -83,25 +138,26 @@ function ensureMic(){
   micWasUsable=ready;
 }
 setInterval(ensureMic,500);
+function supplyCover(s,track){
+  if(s.cover)return;
+  const first=track.bars.findIndex(b=>b.notes.some(n=>n.pitch!=null));
+  const excerpt={...s,bars:s.bars.slice(Math.max(0,first),Math.max(0,first)+2)};
+  const svg=engrave(excerpt,timeline(excerpt),0,430).match(/<svg[\s\S]*?<\/svg>/)?.[0];
+  if(svg)s.cover="data:image/svg+xml,"+encodeURIComponent(svg.replace("<svg ",'<svg xmlns="http://www.w3.org/2000/svg" style="color:#302d38;--paper:#f4f3ee" ').replaceAll('class="measure-shade"','fill="transparent"').replaceAll('class="bar-number"','fill="#706b78" font-size="9"'));
+}
 function registerImport(s){
   const idx=scores.findIndex(old=>old.id===s.id);
   if(idx<0)scores.unshift(s);else scores[idx]=s;
-  const track=timeline(s);
-  if(!s.cover){
-    const first=track.bars.findIndex(b=>b.notes.some(n=>n.pitch!=null));
-    const excerpt={...s,bars:s.bars.slice(Math.max(0,first),Math.max(0,first)+2)};
-    const svg=engrave(excerpt,timeline(excerpt),0,430).match(/<svg[\s\S]*?<\/svg>/)?.[0];
-    if(svg)s.cover="data:image/svg+xml,"+encodeURIComponent(svg.replace("<svg ",'<svg xmlns="http://www.w3.org/2000/svg" style="color:#302d38;--paper:#f4f3ee" ').replaceAll('class="measure-shade"','fill="transparent"').replaceAll('class="bar-number"','fill="#706b78" font-size="9"'));
-  }
+  const track=timeline(s);supplyCover(s,track);
   byId.set(s.id,s);tracks.set(s.id,track);
 }
-function coverFor(s){return s?.imported?s.cover:"./assets/"+(s?.id||"swan")+".webp";}
+function coverFor(s){return s?.cover||"./assets/"+(s?.id||"swan")+".webp";}
 const link=id=>"#score/"+id, labelInstrument=s=>esc(s.instrument)+" &amp; piano";
 function notify(text){const el=$("#notice");clearTimeout(toastTimer);el.textContent=text;el.classList.add("show");toastTimer=setTimeout(()=>el.classList.remove("show"),4000);}
 function setDrawer(open){document.body.classList.toggle("drawer-open",open);$(".mobile-menu").setAttribute("aria-expanded",open);$("#sidebar").inert=!open&&matchMedia("(max-width:820px)").matches;}
 function sidebar(){
   const nav=(key,name,sym)=>{const active=key===page||((page==="score"||page==="import")&&key==="library");return `<a class="nav-link ${active?"active":""}" href="#${key}" ${active?'aria-current="page"':""}>${icon(sym)}<span>${name}</span>${key==="saved"&&saved.size?`<small>${saved.size}</small>`:""}</a>`;};
-  const rec=recent.filter(id=>byId.has(id)).slice(0,3);
+  const rec=recent.filter(id=>visible(byId.get(id))).slice(0,3);
   $("#sidebar").innerHTML=`<a href="#library" class="brand" aria-label="Cadenza music library">${logo}<span>Cadenza</span></a><div class="side-scroll"><nav class="nav-group" aria-label="Workspace"><div class="nav-label">Workspace</div>${nav("library","Music library","library")}${nav("saved","Saved scores","bookmark")}${nav("recordings","Recordings","recordings")}</nav><nav class="nav-group" aria-label="Practice tools"><div class="nav-label">Practice tools</div><button class="nav-link" data-act="tuner">${icon("tuner")} Tuner</button><button class="nav-link" data-act="metronome">${icon("metronome")} Metronome</button></nav>${rec.length?`<nav class="nav-group" aria-label="Recently opened"><div class="nav-label">Recently opened</div>${rec.map(id=>`<a class="nav-link recent-link" href="${link(id)}">${icon("book",15)} ${esc(byId.get(id).title)}</a>`).join("")}</nav>`:""}</div><div class="profile"><span class="avatar">PG</span><div><strong>Philip Gerrish</strong><small>Personal studio</small></div></div>`;
 }
 function preferences(s){
@@ -127,22 +183,30 @@ function route(){
   sidebar();const title=score?.title||screenNames[page];document.title=title+" · Cadenza";
   $("#crumbs").innerHTML=`<a href="#library">Studio</a><i>/</i>${score?'<a href="#library">Music library</a><i>/</i>':""}<strong>${esc(title)}</strong>`;
   if(page==="import")leaveImport=mountImport(main,{id:byId.get(id)?.imported?id:null,notify,sound,onSave:(item,durable)=>{
-    registerImport(item);go(link(item.id));notify(durable?"Score saved to your music library.":"Score available in this tab. Browser storage is unavailable.");
+    registerImport(item);disk.changed();go(link(item.id));notify(durable?"Score saved to your music library.":"Score available in this tab. Browser storage is unavailable.");
   }});else if(page==="score")reader();else if(page==="recordings")recordings();else library();window.scrollTo(0,0);
 }
 function go(hash){if(location.hash!==hash)history.pushState(null,"",hash);route();}
 function empty(sym,title,body,action){return `<div class="empty">${icon(sym,28)}<h3>${title}</h3><p>${body}</p>${action||""}</div>`;}
-function feature(){const s=byId.get("swan");return `<section id="feature" class="hero" aria-label="Featured score"><img src="./assets/hero-swan.webp" alt="" fetchpriority="high" width="1812" height="604"><div class="hero-content"><span class="eyebrow">${icon("star",15)} Featured score</span><h2>${esc(s.title)}</h2><p class="hero-composer">${esc(s.composer)}</p><div class="hero-meta">${icon("note",14)} ${labelInstrument(s)} <span class="dot">·</span> ${s.period}</div><div class="hero-actions"><a class="btn" href="${link(s.id)}">${icon("book",16)} Open score</a><button class="btn preview" data-act="preview">${icon("play",14)} Preview</button></div></div></section>`;}
+function featured(){
+  const first=scores.find(s=>builtInIds.has(s.id)&&visible(s));
+  return !starter.custom.size&&builtInIds.has("swan")&&visible(byId.get("swan"))?byId.get("swan"):first;
+}
+function feature(){
+  const s=featured();if(!s)return "";
+  const cover=s.id==="swan"?"./assets/hero-swan.webp":coverFor(s);
+  return `<section id="feature" class="hero" aria-label="Featured score"><img src="${esc(cover)}" alt="" fetchpriority="high" width="1812" height="604"><div class="hero-content"><span class="eyebrow">${icon("star",15)} Featured score</span><h2>${esc(s.title)}</h2><p class="hero-composer">${esc(s.composer)}</p><div class="hero-meta">${icon("note",14)} ${labelInstrument(s)} <span class="dot">·</span> ${esc(s.period)}</div><div class="hero-actions"><a class="btn" href="${link(s.id)}">${icon("book",16)} Open score</a><button class="btn preview" data-act="preview" data-id="${s.id}">${icon("play",14)} Preview</button></div></div></section>`;
+}
 function library(){
   const all=page==="library";
-  main.innerHTML=`<div class="page-head"><div><h1>${screenNames[page]}</h1><p>${all?"Choose a score and rehearse with your piano accompanist.":"The scores you’ve bookmarked for practice."}</p></div><div class="library-actions">${all?'<a class="btn import-link" href="#import">Import score</a>':""}<label class="search-box">${icon("search",16)}<input id="search" type="search" placeholder="Search scores..." aria-label="Search scores by title or composer" autocomplete="off"><kbd>/</kbd></label></div></div>${all?feature():""}
-  <section class="browse" aria-labelledby="browse-title"><div class="section-head"><div class="section-title"><h2 id="browse-title">${all?"Browse repertoire":"Your scores"}</h2><span class="count" id="score-count"></span></div><div class="browse-tools"><label class="select-wrap">${icon("sliders",15)}<select id="instrument" aria-label="Filter by instrument"><option value="">All instruments</option>${[...new Set(scores.map(s=>s.instrument))].sort().map(x=>`<option>${esc(x)}</option>`).join("")}</select>${icon("chevron",13)}</label><div class="segment" aria-label="Score layout"><button data-act="grid" aria-label="Grid view" title="Grid view">${icon("grid",15)}</button><button data-act="list" aria-label="List view" title="List view">${icon("list",15)}</button></div></div></div><div class="cards" id="cards"></div></section>`;
+  main.innerHTML=`<div class="page-head"><div><h1>${screenNames[page]}</h1><p>${all?"Choose a score and rehearse with your piano accompanist.":"The scores you’ve bookmarked for practice."}</p></div><div class="library-actions">${all?'<a class="btn import-link" href="#import">Import score</a><button type="button" class="btn" data-act="manage-library">Manage library</button>':""}<label class="search-box">${icon("search",16)}<input id="search" type="search" placeholder="Search scores..." aria-label="Search scores by title or composer" autocomplete="off"><kbd>/</kbd></label></div></div>${all?feature():""}
+  <section class="browse" aria-labelledby="browse-title"><div class="section-head"><div class="section-title"><h2 id="browse-title">${all?"Browse repertoire":"Your scores"}</h2><span class="count" id="score-count"></span></div><div class="browse-tools"><label class="select-wrap">${icon("sliders",15)}<select id="instrument" aria-label="Filter by instrument"><option value="">All instruments</option>${[...new Set(scores.filter(visible).map(s=>s.instrument))].sort().map(x=>`<option>${esc(x)}</option>`).join("")}</select>${icon("chevron",13)}</label><div class="segment" aria-label="Score layout"><button data-act="grid" aria-label="Grid view" title="Grid view">${icon("grid",15)}</button><button data-act="list" aria-label="List view" title="List view">${icon("list",15)}</button></div></div></div><div class="cards" id="cards"></div></section>`;
   $("#search").oninput=e=>{query=e.target.value;cards();};$("#instrument").onchange=e=>{instrument=e.target.value;cards();};cards();
 }
 const norm=s=>s.normalize("NFD").replace(/[\u0300-\u036f]/g,"").toLowerCase();
 function cards(){
   if(!$("#cards"))return;const q=norm(query.trim());
-  const available=scores.filter(s=>(page!=="saved"||saved.has(s.id))&&(!instrument||s.instrument===instrument)&&norm([s.title,s.composer,s.instrument,s.period,s.edition,s.key].join(" ")).includes(q));
+  const available=scores.filter(s=>visible(s)&&(page!=="saved"||saved.has(s.id))&&(!instrument||s.instrument===instrument)&&norm([s.title,s.composer,s.instrument,s.period,s.edition,s.key].join(" ")).includes(q));
   if($("#feature"))$("#feature").hidden=!!(q||instrument);
   $("#score-count").textContent=available.length;for(const v of ["grid","list"]){const b=$(`[data-act="${v}"]`);b.classList.toggle("selected",v===view);b.setAttribute("aria-pressed",v===view);}
   $("#cards").classList.toggle("as-list",view==="list"&&available.length>0);
@@ -151,7 +215,7 @@ function cards(){
 }
 function mark(id){
   if(!byId.has(id))return;if(saved.has(id))saved.delete(id);else saved.add(id);const durable=write("saved",[...saved]);sidebar();
-  if(score)controls();else{cards();$(`.card-save[data-id="${id}"]`)?.focus({preventScroll:true});}if(!durable)notify("Saved scores are available for this session only.");
+  disk.changed();if(score)controls();else{cards();$(`.card-save[data-id="${id}"]`)?.focus({preventScroll:true});}if(!durable)notify("Saved scores are available for this session only.");
 }
 function reader(){
   const s=score,warning=tracks.get(s.id).repeatWarning;
@@ -489,6 +553,7 @@ function annotate(){
   $("#save-note").onclick=()=>save($("#annotation").value.trim());if($("#erase"))$("#erase").onclick=()=>save("");$("#annotation").focus();
 }
 function edition(){
+  if(starter.custom.has(score.id)){dialogs.show("Bundled score",`<h3>${esc(score.title)}</h3><p>Included in this build’s starter library.</p>`);return;}
   if(score.imported){dialogs.show("Imported score",`<h3>${esc(score.title)}</h3><p>Imported from ${esc(score.fileName)}. The accompaniment plays the reviewed right- and left-hand parts.</p><a class="btn" href="#import/${score.id}">Review ${score.sourceFormat==="musicxml"?"MusicXML":"PDF"} import</a>`);return;}
   dialogs.show("Rehearsal edition",`<h3>${esc(score.title)}</h3><p>${esc(score.edition)}.</p><p>${esc(score.credit)}</p><p>The piano part is a rehearsal reduction.</p><hr><h3>Score source</h3><p><a href="${esc(score.sourceUrl)}" target="_blank" rel="noopener">${esc(score.source)}</a></p>${score.license?`<p><a href="${esc(score.licenseUrl)}" target="_blank" rel="noopener">${esc(score.license)}</a></p>`:""}`);
 }
@@ -503,7 +568,8 @@ function action(key,el){
     case "grid":case "list":view=key;write("view",view);cards();break;
     case "clear":query=instrument="";$("#search").value=$("#instrument").value="";cards();$("#search").focus();break;
     case "save":mark(el.dataset.id);break;
-    case "preview":go(link("swan"));prefs.mode="listen";persist();controls();play();break;
+    case "manage-library":libraryManager.show();break;
+    case "preview":if(!visible(byId.get(el.dataset.id)))break;go(link(el.dataset.id));prefs.mode="listen";persist();controls();play();break;
     case "play":play();break;case "record":play(true);break;
     case "restart":player.seek(player.bounds()[0]);persist();controls();break;
     case "listen":case "follow":if(prefs.mode!==key){stop();prefs.mode=key;persist();controls();}break;
@@ -543,5 +609,7 @@ window.addEventListener("resize",()=>{if(inFocus())draw();});
 window.visualViewport?.addEventListener("resize",()=>{if(inFocus())draw();});
 window.addEventListener("hashchange",route);window.addEventListener("pagehide",()=>{stop();phone.disconnect();dialogs.close();});
 document.addEventListener("visibilitychange",()=>{if(document.hidden){if(player.running||player.armed||busy)stop();if($("#dialog").open)dialogs.close();}});
+for(const piece of scores)if(starter.custom.has(piece.id))supplyCover(piece,tracks.get(piece.id));
 for(const piece of await importedScores())registerImport(piece);
 route();
+void disk.load();

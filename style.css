@@ -232,3 +232,13 @@ body.focus-mode{overflow:hidden;background:var(--paper)}
 [data-theme="dark"] #focus-toolbar #focus-exit:hover,[data-theme="dark"] #focus-toolbar #focus-exit:focus-visible{background:var(--surface-hover)}
 [data-theme="dark"] .hero-actions .btn:not(.preview){background:#edf1ff;color:#293354;border-color:#edf1ff}
 [data-theme="dark"] .hero-actions .preview{background:#111d3a;color:#fff;border-color:#8b98bd}
+
+/* Personal backup controls and starter repertoire selection. */
+.library-rows{display:grid;gap:0;list-style:none;padding:0;margin:8px 0 0}
+.library-rows li{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 0;border-top:1px solid var(--rule)}
+.library-rows li span{min-width:0;overflow-wrap:anywhere}
+.library-rows li small{display:block;color:var(--muted)}
+.library-rows li button{flex-shrink:0}
+.library-rows input{accent-color:var(--accent)}
+.library-error{font-weight:650}
+#library-result:empty,#library-disk-status:empty{display:none}

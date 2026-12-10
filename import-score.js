@@ -145,3 +145,50 @@ export async function saveImport(score,draft) {
     session.delete(score.id);return true;
   }catch{session.set(score.id,{score,draft:structuredClone(draft)});return false;}
 }
+
+// Backups contain both the rendered edition's ID and the editable review.
+// Read both stores on one transaction so a revision can't be half exported.
+export async function libraryReviews() {
+  let entries;
+  try {
+    const database=await db();
+    entries=await new Promise((resolve,reject)=>{
+      const tx=database.transaction(["scores","reviews"]),scores=tx.objectStore("scores").getAll(),reviews=tx.objectStore("reviews");
+      const rows=[];scores.onsuccess=()=>{for(const s of scores.result){
+        const review=reviews.get(s.id);review.onsuccess=()=>rows.push({id:s.id,draft:review.result});
+      }};
+      tx.oncomplete=()=>resolve(rows);tx.onabort=tx.onerror=()=>reject(tx.error);
+    });
+  }catch(e){if(!session.size)throw e;entries=[];}
+  const result=new Map(entries.map(row=>[row.id,row]));
+  for(const [id,item] of session)result.set(id,{id,draft:item.draft});
+  return [...result.values()];
+}
+export async function deleteImported(id) {
+  const inSession=session.has(id);
+  try{
+    const database=await db();
+    await new Promise((resolve,reject)=>{
+      const tx=database.transaction(["scores","reviews"],"readwrite");
+      tx.objectStore("scores").delete(id);tx.objectStore("reviews").delete(id);
+      tx.oncomplete=resolve;tx.onerror=tx.onabort=()=>reject(tx.error);
+    });
+  }catch(e){if(!inSession)throw e;}
+  session.delete(id);
+}
+export async function mergeImported(items) {
+  const database=await db(),added=[];
+  await new Promise((resolve,reject)=>{
+    const tx=database.transaction(["scores","reviews"],"readwrite"),scores=tx.objectStore("scores"),reviews=tx.objectStore("reviews");
+    for(const {id,draft,score} of items){
+      if(session.has(id))continue;
+      const existing=scores.get(id);
+      existing.onsuccess=()=>{
+        if(existing.result)return;
+        scores.add(score);reviews.put(draft,id);added.push(score);
+      };
+    }
+    tx.oncomplete=resolve;tx.onerror=tx.onabort=()=>reject(tx.error);
+  });
+  return added;
+}
