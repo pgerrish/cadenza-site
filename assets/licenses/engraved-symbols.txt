@@ -1,0 +1,6 @@
+Cadenza optical recognition masks. The source glyph data and original 1000-unit font metrics come from the Verovio 6.4.1 wheel.
+Bravura embedded WOFF2, SHA256 bbc4fcd9b9fcc429d97ad1bbbf0f138fd9cc91bfe6bd275830a59f487c69b6b0
+Leipzig embedded WOFF2, SHA256 f3cf12eac5664a00191fb33a7ef63dc26eb130a894358f69913250cbedabe144
+250 font units per staff space. Masks are sampled at approximately 10 pixels per staff space. SMuFL zero vertical origin is anchorY, as a fraction down from the top of the glyph.
+Bravura: https://github.com/steinbergmedia/bravura/blob/master/LICENSE.txt
+Leipzig: https://github.com/rism-digital/leipzig/blob/main/LICENSE.txt
